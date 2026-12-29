@@ -85,9 +85,19 @@
   </div>
 
   <div class="card">
-    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+    <div class="row" style="justify-content:space-between;margin-bottom:6px;">
       <h2 style="margin:0;">Vídeos no Celular</h2>
       <button class="btn-sm" onclick="loadFiles()">↻ Atualizar</button>
+    </div>
+    <div id="curDirTxt" class="file-meta" style="margin-bottom:8px;word-break:break-all;">📁 Carregando pasta...</div>
+    <div class="row" style="margin-bottom:8px;">
+      <input id="dirInput" type="text" placeholder="/storage/emulated/0/Download">
+      <button class="primary btn-sm" onclick="changeDir(document.getElementById('dirInput').value)">Ir</button>
+    </div>
+    <div class="row" style="margin-bottom:10px;flex-wrap:wrap;">
+      <button class="btn-sm" onclick="changeDir('/storage/emulated/0/Download')">Download</button>
+      <button class="btn-sm" onclick="changeDir('/storage/emulated/0/Movies')">Movies</button>
+      <button class="btn-sm" onclick="changeDir('/storage/emulated/0/DCIM/Camera')">Câmera</button>
     </div>
     <div id="fileList"><span class="file-meta">Carregando vídeos...</span></div>
   </div>
@@ -174,24 +184,44 @@ async function refreshStatus() {
   } catch (_) {}
 }
 
-async function loadFiles() {
-  try {
-    const r = await fetch(API + '/api/files');
-    const d = await r.json();
-    const box = document.getElementById('fileList');
-    if (!d.files || !d.files.length) {
-      box.innerHTML = '<span class="file-meta">Nenhum vídeo encontrado em ' + d.dir + '</span>';
-      return;
-    }
-    box.innerHTML = d.files.map(f => `
+function renderDirData(d) {
+  document.getElementById('curDirTxt').textContent = '📁 ' + d.dir;
+  document.getElementById('dirInput').value = d.dir;
+  const box = document.getElementById('fileList');
+  let out = '';
+  if (d.parent) {
+    out += `<div class="file-item" style="cursor:pointer;" onclick="changeDir('${d.parent.replace(/'/g, "\\'")}')"><div class="file-name">⬆ .. (Voltar pasta)</div></div>`;
+  }
+  if (d.dirs && d.dirs.length) {
+    out += d.dirs.map(sub => `<div class="file-item" style="cursor:pointer;" onclick="changeDir('${sub.path.replace(/'/g, "\\'")}')"><div class="file-name">📂 ${sub.name}</div></div>`).join('');
+  }
+  if (d.files && d.files.length) {
+    out += d.files.map(f => `
       <div class="file-item">
         <div>
-          <div class="file-name">${f.name}</div>
+          <div class="file-name">🎬 ${f.name}</div>
           <div class="file-meta">${f.size_mb} MB</div>
         </div>
         <button class="primary btn-sm" onclick="castFile('${f.path.replace(/'/g, "\\'")}')">▶ Cast</button>
       </div>
     `).join('');
+  } else {
+    out += '<div class="file-meta" style="padding:8px 0;">Nenhum vídeo nesta pasta (' + d.dir + ')</div>';
+  }
+  box.innerHTML = out;
+}
+
+async function changeDir(dirPath) {
+  if (!dirPath || !dirPath.trim()) return;
+  const d = await api('/api/dir', { dir: dirPath.trim() });
+  if (d && d.dir) renderDirData(d);
+}
+
+async function loadFiles() {
+  try {
+    const r = await fetch(API + '/api/files');
+    const d = await r.json();
+    renderDirData(d);
   } catch (e) { document.getElementById('fileList').textContent = 'Erro ao listar arquivos'; }
 }
 

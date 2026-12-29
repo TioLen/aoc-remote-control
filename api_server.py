@@ -213,14 +213,27 @@ class AOCTVController:
         subprocess.run(cmd, check=True)
         return {"status": "playing", "media_url": final_url, "title": title}
 
-    def list_local_videos(self) -> list:
+    def set_media_dir(self, new_dir: str) -> Path:
+        p = Path(new_dir).expanduser().resolve()
+        if not p.exists() or not p.is_dir():
+            raise FileNotFoundError(f"Pasta invalida: {new_dir}")
+        self.media_dir = p
+        return self.media_dir
+
+    def list_local_videos(self) -> dict:
         exts = {".mp4", ".mkv", ".avi", ".mov", ".webm"}
-        items = []
+        files, dirs = [], []
         if self.media_dir.exists():
-            for f in sorted(self.media_dir.iterdir()):
-                if f.is_file() and f.suffix.lower() in exts:
-                    items.append({"name": f.name, "path": str(f), "size_mb": round(f.stat().st_size / (1024 * 1024), 2)})
-        return items
+            for f in sorted(self.media_dir.iterdir(), key=lambda x: x.name.lower()):
+                try:
+                    if f.is_dir() and not f.name.startswith("."):
+                        dirs.append({"name": f.name, "path": str(f)})
+                    elif f.is_file() and f.suffix.lower() in exts:
+                        files.append({"name": f.name, "path": str(f), "size_mb": round(f.stat().st_size / (1024 * 1024), 2)})
+                except PermissionError:
+                    continue
+        parent = str(self.media_dir.parent) if self.media_dir.parent != self.media_dir else None
+        return {"dir": str(self.media_dir), "parent": parent, "dirs": dirs, "files": files}
 
 
 CONTROLLER = None
@@ -267,7 +280,7 @@ class APIHandler(BaseHTTPRequestHandler):
             elif path == "/api/discover":
                 self._send_json(200, CONTROLLER.discover(force=True))
             elif path == "/api/files":
-                self._send_json(200, {"dir": str(CONTROLLER.media_dir), "files": CONTROLLER.list_local_videos()})
+                self._send_json(200, CONTROLLER.list_local_videos())
             elif path.startswith("/api/apps/"):
                 self._send_json(200, CONTROLLER.dial_app(path.split("/")[-1], "status"))
             else:
@@ -303,6 +316,12 @@ class APIHandler(BaseHTTPRequestHandler):
                 muted = bool(body.get("muted", True))
                 CONTROLLER.set_mute(muted)
                 self._send_json(200, {"ok": True, "muted": muted})
+            elif path == "/api/dir":
+                target_dir = body.get("dir")
+                if not target_dir:
+                    return self._send_json(400, {"error": "Campo 'dir' obrigatorio"})
+                CONTROLLER.set_media_dir(target_dir)
+                self._send_json(200, CONTROLLER.list_local_videos())
             elif path == "/api/cast":
                 res = CONTROLLER.cast(
                     file_path=body.get("file"),
