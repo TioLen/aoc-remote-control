@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AOC 32S5295 Remote & Cast</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --accent:#38bdf8; --ok:#22c55e; --danger:#ef4444; --text:#f8fafc; --muted:#94a3b8; }
+  * { box-sizing:border-box; font-family:system-ui,-apple-system,sans-serif; }
+  body { margin:0; padding:14px; background:var(--bg); color:var(--text); max-width:520px; margin-inline:auto; }
+  h1 { font-size:1.15rem; margin:0 0 10px; display:flex; justify-content:space-between; align-items:center; }
+  .badge { font-size:.75rem; padding:3px 8px; border-radius:99px; background:#334155; color:var(--accent); }
+  .card { background:var(--card); border-radius:14px; padding:14px; margin-bottom:12px; box-shadow:0 4px 12px rgba(0,0,0,.25); }
+  .card h2 { font-size:.85rem; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:0 0 10px; }
+  .row { display:flex; gap:8px; align-items:center; }
+  button { flex:1; border:0; border-radius:10px; padding:11px; font-weight:600; font-size:.9rem; cursor:pointer; background:#334155; color:var(--text); }
+  button:active { transform:scale(.97); }
+  button.primary { background:var(--accent); color:#0f172a; }
+  button.danger { background:var(--danger); color:#fff; }
+  button.ok { background:var(--ok); color:#0f172a; }
+  input[type=range] { width:100%; accent-color:var(--accent); }
+  input[type=text] { width:100%; padding:10px; border-radius:10px; border:1px solid #334155; background:#0f172a; color:var(--text); }
+  .time-row { display:flex; justify-content:space-between; font-size:.8rem; color:var(--muted); margin-top:4px; }
+  .file-item { display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid #334155; gap:8px; }
+  .file-item:last-child { border-bottom:0; }
+  .file-name { font-size:.85rem; word-break:break-all; }
+  .file-meta { font-size:.72rem; color:var(--muted); }
+  .btn-sm { flex:0 0 auto; padding:7px 12px; font-size:.8rem; }
+  #toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:#020617; border:1px solid var(--accent); padding:8px 16px; border-radius:99px; font-size:.82rem; display:none; z-index:99; }
+</style>
+</head>
+<body>
+  <h1>
+    <span>📺 AOC 32S5295/78G</span>
+    <span id="tvState" class="badge">CONECTANDO...</span>
+  </h1>
+
+  <div class="card">
+    <h2>Reprodução</h2>
+    <input id="seekBar" type="range" min="0" max="100" value="0">
+    <div class="time-row">
+      <span id="posTxt">00:00:00</span>
+      <span id="durTxt">00:00:00</span>
+    </div>
+    <div class="row" style="margin-top:10px;">
+      <button class="ok" onclick="api('/api/play')">▶ Play</button>
+      <button onclick="api('/api/pause')">⏸ Pause</button>
+      <button class="danger" onclick="api('/api/stop')">⏹ Stop</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Áudio & Sistema</h2>
+    <div class="row">
+      <button class="btn-sm" id="muteBtn" onclick="toggleMute()">🔊 Som</button>
+      <input id="volBar" type="range" min="0" max="100" value="15" oninput="volVal.textContent=this.value" onchange="api('/api/volume',{level:Number(this.value)})">
+      <span id="volVal" style="width:30px;text-align:right;font-size:.85rem;">15</span>
+    </div>
+    <div class="row" style="margin-top:10px;">
+      <button class="btn-sm" style="flex:1" onclick="api('/api/discover',null,'GET')">🔄 Redescobrir TV (SSDP)</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Aplicativos (DIAL)</h2>
+    <div class="row" style="margin-bottom:8px;">
+      <button onclick="api('/api/apps/YouTube/launch')">▶ YouTube</button>
+      <button class="btn-sm danger" onclick="api('/api/apps/YouTube/stop')">✕</button>
+    </div>
+    <div class="row" style="margin-bottom:8px;">
+      <button onclick="api('/api/apps/Netflix/launch')">🎬 Netflix</button>
+      <button class="btn-sm danger" onclick="api('/api/apps/Netflix/stop')">✕</button>
+    </div>
+    <div class="row">
+      <button onclick="api('/api/apps/AmazonInstantVideo/launch')">📦 Prime Video</button>
+      <button class="btn-sm danger" onclick="api('/api/apps/AmazonInstantVideo/stop')">✕</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Transmitir URL Direta (MP4)</h2>
+    <div class="row">
+      <input id="urlInput" type="text" placeholder="Cole o link .mp4 aqui...">
+      <button class="primary btn-sm" onclick="castUrl()">Cast</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <h2 style="margin:0;">Vídeos no Celular</h2>
+      <button class="btn-sm" onclick="loadFiles()">↻ Atualizar</button>
+    </div>
+    <div id="fileList"><span class="file-meta">Carregando vídeos...</span></div>
+  </div>
+
+  <div id="toast"></div>
+
+<script>
+const API = location.origin;
+let isMuted = false, totalSec = 0;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.style.display = 'block';
+  clearTimeout(el._t); el._t = setTimeout(() => el.style.display = 'none', 2600);
+}
+
+function toSec(hms) {
+  if (!hms || !hms.includes(':')) return 0;
+  const p = hms.split(':').map(Number);
+  return p.length === 3 ? p[0]*3600 + p[1]*60 + p[2] : 0;
+}
+
+function toHMS(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const h = String(Math.floor(sec/3600)).padStart(2,'0');
+  const m = String(Math.floor((sec%3600)/60)).padStart(2,'0');
+  const s = String(sec%60).padStart(2,'0');
+  return `${h}:${m}:${s}`;
+}
+
+async function api(path, body = {}, method = 'POST') {
+  try {
+    const opts = { method, headers: { 'Content-Type': 'application/json' } };
+    if (method !== 'GET' && body !== null) opts.body = JSON.stringify(body);
+    const r = await fetch(API + path, opts);
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'Erro na API');
+    toast('OK: ' + (data.action || data.status || data.tv_ip || 'Concluído'));
+    refreshStatus();
+    return data;
+  } catch (e) { toast('Erro: ' + e.message); }
+}
+
+function toggleMute() {
+  isMuted = !isMuted;
+  api('/api/mute', { muted: isMuted });
+}
+
+function castUrl() {
+  const url = document.getElementById('urlInput').value.trim();
+  if (!url) return toast('Informe uma URL MP4');
+  toast('Preparando transmissão...');
+  api('/api/cast', { url, wake_ui: true });
+}
+
+function castFile(path) {
+  toast('Preparando vídeo e acordando TV...');
+  api('/api/cast', { file: path, wake_ui: true });
+}
+
+document.getElementById('seekBar').addEventListener('change', (e) => {
+  if (!totalSec) return;
+  const target = toHMS((Number(e.target.value) / 100) * totalSec);
+  api('/api/seek', { target });
+});
+
+async function refreshStatus() {
+  try {
+    const r = await fetch(API + '/api/status');
+    if (!r.ok) return;
+    const d = await r.json();
+    document.getElementById('tvState').textContent = `${d.state || 'OFF'} (${d.tv_ip || '?'})`;
+    document.getElementById('posTxt').textContent = d.position || '00:00:00';
+    document.getElementById('durTxt').textContent = d.duration || '00:00:00';
+    totalSec = toSec(d.duration);
+    const cur = toSec(d.position);
+    if (totalSec > 0) document.getElementById('seekBar').value = Math.round((cur / totalSec) * 100);
+    if (typeof d.volume === 'number') {
+      document.getElementById('volBar').value = d.volume;
+      document.getElementById('volVal').textContent = d.volume;
+    }
+    isMuted = !!d.muted;
+    document.getElementById('muteBtn').textContent = isMuted ? '🔇 Mudo' : '🔊 Som';
+  } catch (_) {}
+}
+
+async function loadFiles() {
+  try {
+    const r = await fetch(API + '/api/files');
+    const d = await r.json();
+    const box = document.getElementById('fileList');
+    if (!d.files || !d.files.length) {
+      box.innerHTML = '<span class="file-meta">Nenhum vídeo encontrado em ' + d.dir + '</span>';
+      return;
+    }
+    box.innerHTML = d.files.map(f => `
+      <div class="file-item">
+        <div>
+          <div class="file-name">${f.name}</div>
+          <div class="file-meta">${f.size_mb} MB</div>
+        </div>
+        <button class="primary btn-sm" onclick="castFile('${f.path.replace(/'/g, "\\'")}')">▶ Cast</button>
+      </div>
+    `).join('');
+  } catch (e) { document.getElementById('fileList').textContent = 'Erro ao listar arquivos'; }
+}
+
+loadFiles();
+refreshStatus();
+setInterval(refreshStatus, 3000);
+</script>
+</body>
+</html>

@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""API REST JSON + Servidor de Midia Byte-Range para TV AOC 32S5295/78G."""
+import argparse
+import json
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import urllib.request
+from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+from RangeHTTPServer import RangeRequestHandler
+
+ROOT_DIR = Path(__file__).resolve().parent
+SCRIPTS_DIR = ROOT_DIR / "scripts"
+CACHE_DIR = ROOT_DIR / ".cast_cache"
+CACHE_DIR.mkdir(exist_ok=True)
+PROTO = "http:" + "//"
+
+
+class QuietRangeHandler(RangeRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+
+class AOCTVController:
+    def __init__(self, media_dir: Path, media_port: int = 8000):
+        self.media_dir = media_dir
+        self.media_port = media_port
+        self.tv_ip = None
+        self.tv_host = None
+        self.local_ip = None
+        self.media_server = None
+        self.active_media_port = media_port
+        self._lock = threading.Lock()
+
+    def start_media_server(self) -> None:
+        handler = partial(QuietRangeHandler, directory=str(CACHE_DIR))
+        HTTPServer.allow_reuse_address = True
+        for port in range(self.media_port, self.media_port + 20):
+            try:
+                srv = HTTPServer(("0.0.0.0", port), handler)
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                self.media_server = srv
+                self.active_media_port = port
+                print(f"[MEDIA] RangeHTTPServer ativo na porta {port}")
+                return
+            except OSError as e:
+                if e.errno == 98:
+                    continue
+                raise
+        raise RuntimeError("Nenhuma porta livre para midia.")
+
+    def discover(self, force: bool = False) -> dict:
+        with self._lock:
+            if self.tv_host and not force:
+                return {"tv_ip": self.tv_ip, "tv_host": self.tv_host, "local_ip": self.local_ip}
+            aw_url = subprocess.check_output(
+                [sys.executable, str(SCRIPTS_DIR / "ssdp_discovery.py")],
+                text=True, timeout=10
+            ).strip().rstrip("/")
+            if not aw_url:
+                raise RuntimeError("TV AOC nao encontrada via SSDP.")
+            self.tv_host = aw_url[:-3] if aw_url.endswith("/aw") else aw_url
+            self.tv_ip = self.tv_host.replace(PROTO, "").split(":")[0]
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect((self.tv_ip, 80))
+                self.local_ip = s.getsockname()[0]
+            finally:
+                s.close()
+            return {"tv_ip": self.tv_ip, "tv_host": self.tv_host, "local_ip": self.local_ip}
+
+    def _soap_call(self, service: str, action: str, inner_xml: str, retry: bool = True) -> str:
+        if not self.tv_host:
+            self.discover()
+        service_map = {
+            "AVTransport": ("urn:schemas-upnp-org:service:AVTransport:1", "/aw/MediaRenderer_AVTransport/control"),
+            "RenderingControl": ("urn:schemas-upnp-org:service:RenderingControl:1", "/aw/MediaRenderer_RenderingControl/control"),
+        }
+        urn, path = service_map[service]
+        url = f"{self.tv_host}{path}"
+        ns_soap = PROTO + "schemas.xmlsoap.org/soap/envelope/"
+        ns_enc = PROTO + "schemas.xmlsoap.org/soap/encoding/"
+        envelope = (
+            f'<?xml version="1.0" encoding="utf-8"?>'
+            f'<s:Envelope s:encodingStyle="{ns_enc}" xmlns:s="{ns_soap}">'
+            f'<s:Body><u:{action} xmlns:u="{urn}">{inner_xml}</u:{action}></s:Body>'
+            f'</s:Envelope>'
+        ).encode("utf-8")
+        req = urllib.request.Request(url, data=envelope, method="POST", headers={
+            "Content-Type": "text/xml; charset=utf-8",
+            "SOAPACTION": f'"{urn}#{action}"',
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                return resp.read().decode("utf-8", errors="ignore")
+        except Exception:
+            if retry:
+                self.discover(force=True)
+                return self._soap_call(service, action, inner_xml, retry=False)
+            raise
+
+    @staticmethod
+    def _extract_tag(xml_text: str, tag: str) -> str:
+        m = re.search(rf"<{tag}>(.*?)</{tag}>", xml_text, re.DOTALL)
+        return m.group(1).strip() if m else ""
+
+    def get_status(self) -> dict:
+        t_xml = self._soap_call("AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>")
+        p_xml = self._soap_call("AVTransport", "GetPositionInfo", "<InstanceID>0</InstanceID>")
+        v_xml = self._soap_call("RenderingControl", "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>")
+        m_xml = self._soap_call("RenderingControl", "GetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel>")
+        return {
+            "tv_ip": self.tv_ip,
+            "state": self._extract_tag(t_xml, "CurrentTransportState"),
+            "status": self._extract_tag(t_xml, "CurrentTransportStatus"),
+            "duration": self._extract_tag(p_xml, "TrackDuration"),
+            "position": self._extract_tag(p_xml, "RelTime"),
+            "track_uri": self._extract_tag(p_xml, "TrackURI"),
+            "volume": int(self._extract_tag(v_xml, "CurrentVolume") or 0),
+            "muted": self._extract_tag(m_xml, "CurrentMute") == "1",
+        }
+
+    def play(self) -> None:
+        self._soap_call("AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+
+    def pause(self) -> None:
+        self._soap_call("AVTransport", "Pause", "<InstanceID>0</InstanceID>")
+
+    def stop(self) -> None:
+        self._soap_call("AVTransport", "Stop", "<InstanceID>0</InstanceID>")
+
+    def seek(self, target: str) -> None:
+        self._soap_call("AVTransport", "Seek", f"<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{target}</Target>")
+
+    def set_volume(self, level: int) -> None:
+        level = max(0, min(100, int(level)))
+        self._soap_call("RenderingControl", "SetVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{level}</DesiredVolume>")
+
+    def set_mute(self, mute: bool) -> None:
+        val = "1" if mute else "0"
+        self._soap_call("RenderingControl", "SetMute", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{val}</DesiredMute>")
+
+    def dial_app(self, app_name: str, action: str) -> dict:
+        if not self.tv_ip:
+            self.discover()
+        base = f"{PROTO}{self.tv_ip}:56789/apps/{app_name}"
+        if action == "status":
+            with urllib.request.urlopen(base, timeout=4) as r:
+                return {"app": app_name, "state": self._extract_tag(r.read().decode("utf-8", errors="ignore"), "state")}
+        elif action == "launch":
+            req = urllib.request.Request(base, data=b"", method="POST")
+            with urllib.request.urlopen(req, timeout=5):
+                return {"app": app_name, "action": "launched"}
+        elif action == "stop":
+            req = urllib.request.Request(f"{base}/run", method="DELETE")
+            with urllib.request.urlopen(req, timeout=5):
+                return {"app": app_name, "action": "stopped"}
+        raise ValueError("Acao DIAL invalida.")
+
+    def _prepare_file(self, src_path: Path, force_transcode: bool = False) -> Path:
+        out_path = CACHE_DIR / f"{src_path.stem}_aoc.mp4"
+        needs_reencode = force_transcode or src_path.suffix.lower() != ".mp4"
+        if not needs_reencode:
+            try:
+                probe = subprocess.check_output(
+                    ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,pix_fmt", "-of", "default=noprint_wrappers=1", str(src_path)],
+                    text=True
+                )
+                needs_reencode = not ("codec_name=h264" in probe and "pix_fmt=yuv420p" in probe and "codec_name=aac" in probe)
+            except Exception:
+                needs_reencode = True
+        if not needs_reencode:
+            cmd = ["ffmpeg", "-y", "-i", str(src_path), "-c", "copy", "-movflags", "+faststart", str(out_path)]
+        else:
+            cmd = [
+                "ffmpeg", "-y", "-i", str(src_path),
+                "-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+                "-movflags", "+faststart", str(out_path)
+            ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return out_path
+
+    def cast(self, file_path=None, media_url=None, title="AOC Cast", wake_ui=True, transcode=False) -> dict:
+        if not self.tv_host:
+            self.discover()
+        if file_path:
+            p = Path(file_path).expanduser()
+            if not p.is_absolute():
+                p = (self.media_dir / p).resolve()
+            if not p.exists():
+                raise FileNotFoundError(f"Arquivo nao encontrado: {p}")
+            ready = self._prepare_file(p, force_transcode=transcode)
+            final_url = f"{PROTO}{self.local_ip}:{self.active_media_port}/{ready.name}"
+            title = title or p.stem
+        elif media_url:
+            final_url = media_url
+        else:
+            raise ValueError("Informe 'file' ou 'url'.")
+        inject_script = str(SCRIPTS_DIR / "inject_media.py")
+        ctrl_url = f"{self.tv_host}/aw/MediaRenderer_AVTransport/control"
+        cmd = [sys.executable, inject_script, "--tv", ctrl_url, "--media", final_url, "--title", title]
+        if not wake_ui:
+            cmd.append("--no-wake")
+        subprocess.run(cmd, check=True)
+        return {"status": "playing", "media_url": final_url, "title": title}
+
+    def list_local_videos(self) -> list:
+        exts = {".mp4", ".mkv", ".avi", ".mov", ".webm"}
+        items = []
+        if self.media_dir.exists():
+            for f in sorted(self.media_dir.iterdir()):
+                if f.is_file() and f.suffix.lower() in exts:
+                    items.append({"name": f.name, "path": str(f), "size_mb": round(f.stat().st_size / (1024 * 1024), 2)})
+        return items
+
+
+CONTROLLER = None
+
+
+class APIHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        print(f"[API] {self.command} {self.path} -> {format % args}")
+
+    def _send_json(self, code: int, payload: dict) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", 0))
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+    def do_OPTIONS(self):
+        self._send_json(200, {"ok": True})
+
+    def do_GET(self):
+        path = urlparse(self.path).path.rstrip("/")
+        try:
+            if path in ("", "/"):
+                html = (ROOT_DIR / "index.html").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+            elif path == "/api/status":
+                self._send_json(200, CONTROLLER.get_status())
+            elif path == "/api/discover":
+                self._send_json(200, CONTROLLER.discover(force=True))
+            elif path == "/api/files":
+                self._send_json(200, {"dir": str(CONTROLLER.media_dir), "files": CONTROLLER.list_local_videos()})
+            elif path.startswith("/api/apps/"):
+                self._send_json(200, CONTROLLER.dial_app(path.split("/")[-1], "status"))
+            else:
+                self._send_json(404, {"error": "Rota nao encontrada"})
+        except Exception as e:
+            self._send_json(500, {"error": str(e)})
+
+    def do_POST(self):
+        path = urlparse(self.path).path.rstrip("/")
+        try:
+            body = self._read_json()
+            if path == "/api/play":
+                CONTROLLER.play()
+                self._send_json(200, {"ok": True, "action": "play"})
+            elif path == "/api/pause":
+                CONTROLLER.pause()
+                self._send_json(200, {"ok": True, "action": "pause"})
+            elif path == "/api/stop":
+                CONTROLLER.stop()
+                self._send_json(200, {"ok": True, "action": "stop"})
+            elif path == "/api/seek":
+                target = body.get("target")
+                if not target:
+                    return self._send_json(400, {"error": "Campo 'target' obrigatorio"})
+                CONTROLLER.seek(target)
+                self._send_json(200, {"ok": True, "action": "seek", "target": target})
+            elif path == "/api/volume":
+                if "level" not in body:
+                    return self._send_json(400, {"error": "Campo 'level' obrigatorio"})
+                CONTROLLER.set_volume(body["level"])
+                self._send_json(200, {"ok": True, "volume": int(body["level"])})
+            elif path == "/api/mute":
+                muted = bool(body.get("muted", True))
+                CONTROLLER.set_mute(muted)
+                self._send_json(200, {"ok": True, "muted": muted})
+            elif path == "/api/cast":
+                res = CONTROLLER.cast(
+                    file_path=body.get("file"),
+                    media_url=body.get("url"),
+                    title=body.get("title", "AOC Cast"),
+                    wake_ui=bool(body.get("wake_ui", True)),
+                    transcode=bool(body.get("transcode", False)),
+                )
+                self._send_json(200, res)
+            elif path.startswith("/api/apps/"):
+                parts = path.split("/")
+                app = parts[3]
+                action = parts[4] if len(parts) > 4 else "launch"
+                self._send_json(200, CONTROLLER.dial_app(app, action))
+            else:
+                self._send_json(404, {"error": "Rota nao encontrada"})
+        except Exception as e:
+            self._send_json(500, {"error": str(e)})
+
+
+def main():
+    global CONTROLLER
+    parser = argparse.ArgumentParser(description="API REST para TV AOC 32S5295/78G")
+    parser.add_argument("--port", type=int, default=5000)
+    parser.add_argument("--media-port", type=int, default=8000)
+    parser.add_argument("--media-dir", default="/storage/emulated/0/Download")
+    args = parser.parse_args()
+
+    if shutil.which("termux-wake-lock"):
+        subprocess.run(["termux-wake-lock"], check=False)
+
+    CONTROLLER = AOCTVController(media_dir=Path(args.media_dir).expanduser().resolve(), media_port=args.media_port)
+    CONTROLLER.start_media_server()
+
+    try:
+        info = CONTROLLER.discover()
+        print(f"[SSDP] TV conectada: {info['tv_ip']} | IP Local: {info['local_ip']}")
+    except Exception as e:
+        print(f"[SSDP] Aviso inicial: {e}")
+
+    ThreadingHTTPServer.allow_reuse_address = True
+    api = ThreadingHTTPServer(("0.0.0.0", args.port), APIHandler)
+    print(f"[API] Servidor REST rodando na porta {args.port}")
+    try:
+        api.serve_forever()
+    except KeyboardInterrupt:
+        print("\nEncerrando API...")
+        api.shutdown()
+
+if __name__ == "__main__":
+    main()

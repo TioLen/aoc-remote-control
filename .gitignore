@@ -1,0 +1,5 @@
+.cast_cache/
+__pycache__/
+*.log
+*.mp4
+*.mkv
