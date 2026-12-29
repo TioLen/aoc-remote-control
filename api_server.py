@@ -27,6 +27,11 @@ PROTO = "http:" + "//"
 class QuietRangeHandler(RangeRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def end_headers(self):
+        self.send_header("transferMode.dlna.org", "Streaming")
+        self.send_header("contentFeatures.dlna.org", "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000")
+        super().end_headers()
+
     def log_message(self, format, *args):
         pass
 
@@ -42,6 +47,15 @@ class AOCTVController:
         self.active_media_port = media_port
         self.proxy_url = None
         self.proxy_error = None
+        self._play_started_at = None
+        self._paused_sec = 0.0
+        self._is_paused = False
+        self._last_duration = "00:00:00"
+        self._ignore_proxy_err = False
+        self._last_media_url = None
+        self._last_title = "AOC Cast"
+        self._last_raw_source = None
+        self._last_is_url = False
         self._lock = threading.Lock()
 
     def start_media_server(self) -> None:
@@ -121,36 +135,134 @@ class AOCTVController:
         p_xml = self._soap_call("AVTransport", "GetPositionInfo", "<InstanceID>0</InstanceID>")
         v_xml = self._soap_call("RenderingControl", "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>")
         m_xml = self._soap_call("RenderingControl", "GetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel>")
+        tv_state = self._extract_tag(t_xml, "CurrentTransportState")
+        tv_dur = self._extract_tag(p_xml, "TrackDuration")
+        tv_pos = self._extract_tag(p_xml, "RelTime")
+        if tv_dur and tv_dur not in ("00:00:00", "NOT_IMPLEMENTED"):
+            self._last_duration = tv_dur
+        if self._is_paused:
+            tv_state = "PAUSED_PLAYBACK"
+            tv_pos = self._sec_to_hms(self._paused_sec)
+            tv_dur = self._last_duration
+        elif tv_state == "PLAYING" and self._hms_to_sec(tv_pos) <= 1.0 and self._play_started_at:
+            tv_pos = self._sec_to_hms(self._paused_sec + (time.time() - self._play_started_at))
+            if not tv_dur or tv_dur in ("00:00:00", "NOT_IMPLEMENTED"):
+                tv_dur = self._last_duration
         return {
             "tv_ip": self.tv_ip,
-            "state": self._extract_tag(t_xml, "CurrentTransportState"),
+            "state": tv_state,
             "status": self._extract_tag(t_xml, "CurrentTransportStatus"),
-            "duration": self._extract_tag(p_xml, "TrackDuration"),
-            "position": self._extract_tag(p_xml, "RelTime"),
+            "duration": tv_dur,
+            "position": tv_pos,
             "track_uri": self._extract_tag(p_xml, "TrackURI"),
             "volume": int(self._extract_tag(v_xml, "CurrentVolume") or 0),
             "muted": self._extract_tag(m_xml, "CurrentMute") == "1",
             "proxy_error": self.proxy_error,
         }
 
+    @staticmethod
+    def _sec_to_hms(sec: float) -> str:
+        s = max(0, int(sec))
+        return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+
+    @staticmethod
+    def _hms_to_sec(hms: str) -> float:
+        if not hms or ":" not in hms:
+            return 0.0
+        parts = [float(x) for x in hms.split(":")]
+        return parts[0] * 3600 + parts[1] * 60 + parts[2] if len(parts) == 3 else 0.0
+
+    def _build_resumed_media(self, start_sec: float) -> str:
+        sec_int = int(start_sec)
+        if sec_int < 2:
+            return self._last_media_url
+        if self._last_is_url:
+            api_port = getattr(self, "api_port", 5000)
+            return f"{PROTO}{self.local_ip}:{api_port}/stream/live.mp4?start={sec_int}"
+        if not self._last_raw_source:
+            return self._last_media_url
+        out_resume = CACHE_DIR / f"resume_{sec_int}_aoc.mp4"
+        for old_f in CACHE_DIR.glob("resume_*_aoc.mp4"):
+            try:
+                old_f.unlink()
+            except Exception:
+                pass
+        cmd = [
+            "ffmpeg", "-y", "-ss", str(sec_int),
+            "-i", self._last_raw_source,
+            "-c", "copy", "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart",
+            str(out_resume)
+        ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return f"{PROTO}{self.local_ip}:{self.active_media_port}/{out_resume.name}"
+
     def play(self) -> None:
-        self._soap_call("AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+        self._ignore_proxy_err = False
+        self.proxy_error = None
+        resume_sec = self._paused_sec if self._is_paused else 0.0
+        try:
+            t_xml = self._soap_call("AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>")
+            cur_state = self._extract_tag(t_xml, "CurrentTransportState")
+        except Exception:
+            cur_state = "STOPPED"
+
+        if cur_state == "PAUSED_PLAYBACK":
+            self._soap_call("AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+        elif self._last_media_url:
+            target_url = self._build_resumed_media(resume_sec) if resume_sec >= 2.0 else self._last_media_url
+            inject_script = str(SCRIPTS_DIR / "inject_media.py")
+            ctrl_url = f"{self.tv_host}/aw/MediaRenderer_AVTransport/control"
+            subprocess.run(
+                [sys.executable, inject_script, "--tv", ctrl_url, "--media", target_url, "--title", self._last_title, "--no-wake"],
+                check=True
+            )
+        else:
+            self._soap_call("AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+
+        self._paused_sec = resume_sec
+        self._play_started_at = time.time()
+        self._is_paused = False
 
     def pause(self) -> None:
+        self._ignore_proxy_err = True
+        if not self._is_paused and self._play_started_at:
+            self._paused_sec += max(0.0, time.time() - self._play_started_at)
         try:
-            self._soap_call("AVTransport", "Pause", "<InstanceID>0</InstanceID>")
-        except Exception as e:
-            raise RuntimeError("A TV recusou Pause neste stream (servidor remoto sem suporte a pausa).") from e
-
-    def stop(self) -> None:
-        self.proxy_url = None
-        try:
-            self._soap_call("AVTransport", "Stop", "<InstanceID>0</InstanceID>")
+            p_xml = self._soap_call("AVTransport", "GetPositionInfo", "<InstanceID>0</InstanceID>")
+            tv_sec = self._hms_to_sec(self._extract_tag(p_xml, "RelTime"))
+            if tv_sec > 2.0:
+                self._paused_sec = tv_sec
         except Exception:
             pass
+        self._play_started_at = None
+        self._is_paused = True
+        try:
+            self._soap_call("AVTransport", "Pause", "<InstanceID>0</InstanceID>")
+        except Exception:
+            self._soap_call("AVTransport", "Stop", "<InstanceID>0</InstanceID>")
+
+    def stop(self) -> None:
+        self._ignore_proxy_err = True
+        self.proxy_url = None
+        self._play_started_at = None
+        self._paused_sec = 0.0
+        self._last_duration = "00:00:00"
+        self._is_paused = False
+        for action, xml in [
+            ("Stop", "<InstanceID>0</InstanceID>"),
+            ("SetAVTransportURI", "<InstanceID>0</InstanceID><CurrentURI></CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"),
+        ]:
+            try:
+                self._soap_call("AVTransport", action, xml)
+            except Exception:
+                pass
 
     def seek(self, target: str) -> None:
-        self._soap_call("AVTransport", "Seek", f"<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{target}</Target>")
+        sec = self._hms_to_sec(target)
+        self._paused_sec = sec
+        self._is_paused = True
+        self.play()
 
     def set_volume(self, level: int) -> None:
         level = max(0, min(100, int(level)))
@@ -198,7 +310,7 @@ class AOCTVController:
         else:
             cmd = [
                 "ffmpeg", "-y", "-i", str(src_path),
-                "-vf", rr"scale=-2:min(720\,ih)",
+                "-vf", r"scale=-2:min(720\,ih)",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                 "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
@@ -234,7 +346,12 @@ class AOCTVController:
         cmd = [sys.executable, inject_script, "--tv", ctrl_url, "--media", final_url, "--title", title]
         if not wake_ui:
             cmd.append("--no-wake")
+        self._last_media_url = final_url
+        self._last_title = title
         subprocess.run(cmd, check=True)
+        self._paused_sec = 0.0
+        self._play_started_at = time.time()
+        self._is_paused = False
         dur_str, size_mb = self._probe_meta(str(ready) if file_path else media_url)
         self.add_history(title=title, source=str(p) if file_path else media_url, is_url=bool(media_url and not file_path), duration=dur_str, size_mb=size_mb)
         return {"status": "playing", "media_url": final_url, "title": title}
@@ -319,6 +436,35 @@ class AOCTVController:
         if not CONTROLLER.proxy_url:
             handler.send_error(404, "Nenhuma URL externa ativa")
             return
+        from urllib.parse import parse_qs
+        qs = parse_qs(urlparse(handler.path).query)
+        start_sec = int(float(qs.get("start", ["0"])[0]))
+        if start_sec >= 2 and not head_only:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "video/mp4")
+            handler.send_header("transferMode.dlna.org", "Streaming")
+            handler.end_headers()
+            cmd = [
+                "ffmpeg", "-loglevel", "error", "-ss", str(start_sec),
+                "-user_agent", "Mozilla/5.0 (Linux; Android 13) Chrome/120.0.0.0",
+                "-i", CONTROLLER.proxy_url,
+                "-c", "copy", "-avoid_negative_ts", "make_zero",
+                "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "pipe:1"
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+            try:
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+            except BrokenPipeError:
+                pass
+            finally:
+                proc.kill()
+                proc.wait()
+            return
         headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36", "Referer": "https://youtube.com"}
         rng = handler.headers.get("Range")
         if rng:
@@ -345,7 +491,8 @@ class AOCTVController:
         except BrokenPipeError:
             pass
         except Exception as e:
-            CONTROLLER.proxy_error = str(e)
+            if not getattr(CONTROLLER, "_ignore_proxy_err", False):
+                CONTROLLER.proxy_error = str(e)
             print(f"[PROXY] Erro: {e}")
             try:
                 handler.send_error(502, str(e))

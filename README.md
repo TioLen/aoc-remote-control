@@ -54,3 +54,10 @@ Rotas disponiveis (JSON):
 - GET  /api/apps/{AppName}    -> Status do app DIAL (YouTube, Netflix, AmazonInstantVideo)
 - POST /api/apps/{AppName}/launch -> Abre o app na TV
 - POST /api/apps/{AppName}/stop   -> Fecha o app na TV
+
+---
+
+## 6. Status Atual (Alpha 3 — Funcionamento Parcial)
+
+- **Operacional:** Descoberta SSDP, despertar de UI via DIAL (YouTube/Netflix/Prime Video), cast de arquivos locais MP4, reducao automatica de 1080p para 720p, proxy HTTP/1.1 Byte-Range para URLs externas abertas, controle de volume/mudo, navegador de diretorios e historico persistente com titulo real.
+- **Limitacoes conhecidas (Em ajuste / Firmware AwoX mediaCTRL 2.1):** O renderer da TV retorna UPnP Error 710 (Seek mode not supported) para comandos nativos de Seek e Pause em streams HTTP; a retomada exata apos pausa e o seek via corte em tempo real ainda estao em fase experimental.
