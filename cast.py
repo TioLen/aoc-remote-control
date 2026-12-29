@@ -95,7 +95,7 @@ def prepare_media(input_path: Path, force_transcode: bool = False) -> Path:
         print(f"[FFmpeg] Convertendo para H.264 High@4.1 + AAC + faststart...")
         cmd = [
             "ffmpeg", "-y", "-i", str(input_path),
-            "-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
+            "-vf", "scale=-2:min(720\\,ih)", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
             "-movflags", "+faststart",
             str(output_path),

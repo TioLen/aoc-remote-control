@@ -8,17 +8,19 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 from RangeHTTPServer import RangeRequestHandler
 
 ROOT_DIR = Path(__file__).resolve().parent
 SCRIPTS_DIR = ROOT_DIR / "scripts"
 CACHE_DIR = ROOT_DIR / ".cast_cache"
 CACHE_DIR.mkdir(exist_ok=True)
+HISTORY_FILE = ROOT_DIR / "history.json"
 PROTO = "http:" + "//"
 
 
@@ -38,6 +40,8 @@ class AOCTVController:
         self.local_ip = None
         self.media_server = None
         self.active_media_port = media_port
+        self.proxy_url = None
+        self.proxy_error = None
         self._lock = threading.Lock()
 
     def start_media_server(self) -> None:
@@ -126,16 +130,24 @@ class AOCTVController:
             "track_uri": self._extract_tag(p_xml, "TrackURI"),
             "volume": int(self._extract_tag(v_xml, "CurrentVolume") or 0),
             "muted": self._extract_tag(m_xml, "CurrentMute") == "1",
+            "proxy_error": self.proxy_error,
         }
 
     def play(self) -> None:
         self._soap_call("AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
 
     def pause(self) -> None:
-        self._soap_call("AVTransport", "Pause", "<InstanceID>0</InstanceID>")
+        try:
+            self._soap_call("AVTransport", "Pause", "<InstanceID>0</InstanceID>")
+        except Exception as e:
+            raise RuntimeError("A TV recusou Pause neste stream (servidor remoto sem suporte a pausa).") from e
 
     def stop(self) -> None:
-        self._soap_call("AVTransport", "Stop", "<InstanceID>0</InstanceID>")
+        self.proxy_url = None
+        try:
+            self._soap_call("AVTransport", "Stop", "<InstanceID>0</InstanceID>")
+        except Exception:
+            pass
 
     def seek(self, target: str) -> None:
         self._soap_call("AVTransport", "Seek", f"<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{target}</Target>")
@@ -166,15 +178,19 @@ class AOCTVController:
         raise ValueError("Acao DIAL invalida.")
 
     def _prepare_file(self, src_path: Path, force_transcode: bool = False) -> Path:
-        out_path = CACHE_DIR / f"{src_path.stem}_aoc.mp4"
+        out_path = CACHE_DIR / f"{src_path.stem}_720p_aoc.mp4"
         needs_reencode = force_transcode or src_path.suffix.lower() != ".mp4"
         if not needs_reencode:
             try:
                 probe = subprocess.check_output(
-                    ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,pix_fmt", "-of", "default=noprint_wrappers=1", str(src_path)],
+                    ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,pix_fmt,height", "-of", "default=noprint_wrappers=1", str(src_path)],
                     text=True
                 )
-                needs_reencode = not ("codec_name=h264" in probe and "pix_fmt=yuv420p" in probe and "codec_name=aac" in probe)
+                height_ok = True
+                for line in probe.splitlines():
+                    if line.startswith("height=") and int(line.split("=")[1]) > 720:
+                        height_ok = False
+                needs_reencode = not ("codec_name=h264" in probe and "pix_fmt=yuv420p" in probe and "codec_name=aac" in probe and height_ok)
             except Exception:
                 needs_reencode = True
         if not needs_reencode:
@@ -182,14 +198,16 @@ class AOCTVController:
         else:
             cmd = [
                 "ffmpeg", "-y", "-i", str(src_path),
-                "-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
+                "-vf", rr"scale=-2:min(720\,ih)",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
                 "-movflags", "+faststart", str(out_path)
             ]
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         return out_path
 
-    def cast(self, file_path=None, media_url=None, title="AOC Cast", wake_ui=True, transcode=False) -> dict:
+    def cast(self, file_path=None, media_url=None, title=None, wake_ui=True, transcode=False) -> dict:
         if not self.tv_host:
             self.discover()
         if file_path:
@@ -202,7 +220,13 @@ class AOCTVController:
             final_url = f"{PROTO}{self.local_ip}:{self.active_media_port}/{ready.name}"
             title = title or p.stem
         elif media_url:
-            final_url = media_url
+            self.proxy_url = media_url
+            self.proxy_error = None
+            api_port = getattr(self, "api_port", 5000)
+            final_url = f"{PROTO}{self.local_ip}:{api_port}/stream/live.mp4"
+            if not title:
+                raw_name = unquote(Path(urlparse(media_url).path).name)
+                title = Path(raw_name).stem if raw_name else "AOC Cast"
         else:
             raise ValueError("Informe 'file' ou 'url'.")
         inject_script = str(SCRIPTS_DIR / "inject_media.py")
@@ -211,6 +235,8 @@ class AOCTVController:
         if not wake_ui:
             cmd.append("--no-wake")
         subprocess.run(cmd, check=True)
+        dur_str, size_mb = self._probe_meta(str(ready) if file_path else media_url)
+        self.add_history(title=title, source=str(p) if file_path else media_url, is_url=bool(media_url and not file_path), duration=dur_str, size_mb=size_mb)
         return {"status": "playing", "media_url": final_url, "title": title}
 
     def set_media_dir(self, new_dir: str) -> Path:
@@ -219,6 +245,59 @@ class AOCTVController:
             raise FileNotFoundError(f"Pasta invalida: {new_dir}")
         self.media_dir = p
         return self.media_dir
+
+    def _probe_meta(self, target: str) -> tuple[str, float]:
+        dur_str, size_mb = "--:--:--", 0.0
+        p = Path(target)
+        if p.exists() and p.is_file():
+            size_mb = round(p.stat().st_size / (1024 * 1024), 2)
+        try:
+            out = subprocess.check_output(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration,size", "-of", "default=noprint_wrappers=1", target],
+                text=True, timeout=5
+            )
+            for line in out.splitlines():
+                if line.startswith("duration="):
+                    sec = int(float(line.split("=")[1]))
+                    dur_str = f"{sec//3600:02d}:{(sec%3600)//60:02d}:{sec%60:02d}"
+                elif line.startswith("size=") and size_mb == 0.0:
+                    size_mb = round(int(line.split("=")[1]) / (1024 * 1024), 2)
+        except Exception:
+            pass
+        return dur_str, size_mb
+
+    def load_history(self) -> list:
+        if not HISTORY_FILE.exists():
+            return []
+        try:
+            return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+
+    def save_history(self, items: list) -> None:
+        HISTORY_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def add_history(self, title: str, source: str, is_url: bool, duration: str, size_mb: float) -> None:
+        items = self.load_history()
+        items = [x for x in items if x.get("source") != source]
+        items.insert(0, {
+            "id": str(int(time.time() * 1000)),
+            "title": title,
+            "source": source,
+            "is_url": is_url,
+            "duration": duration,
+            "size_mb": size_mb
+        })
+        self.save_history(items[:50])
+
+    def delete_history_item(self, item_id: str) -> list:
+        items = [x for x in self.load_history() if x.get("id") != item_id]
+        self.save_history(items)
+        return items
+
+    def clear_history(self) -> list:
+        self.save_history([])
+        return []
 
     def list_local_videos(self) -> dict:
         exts = {".mp4", ".mkv", ".avi", ".mov", ".webm"}
@@ -235,6 +314,43 @@ class AOCTVController:
         parent = str(self.media_dir.parent) if self.media_dir.parent != self.media_dir else None
         return {"dir": str(self.media_dir), "parent": parent, "dirs": dirs, "files": files}
 
+
+    def handle_stream_proxy(self, handler, head_only: bool = False) -> None:
+        if not CONTROLLER.proxy_url:
+            handler.send_error(404, "Nenhuma URL externa ativa")
+            return
+        headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36", "Referer": "https://youtube.com"}
+        rng = handler.headers.get("Range")
+        if rng:
+            headers["Range"] = rng
+        req = urllib.request.Request(CONTROLLER.proxy_url, headers=headers, method="HEAD" if head_only else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                handler.send_response(resp.status)
+                for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                    val = resp.headers.get(h)
+                    if val:
+                        handler.send_header(h, val)
+                if not resp.headers.get("Accept-Ranges"):
+                    handler.send_header("Accept-Ranges", "bytes")
+                handler.send_header("transferMode.dlna.org", "Streaming")
+                handler.send_header("contentFeatures.dlna.org", "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000")
+                handler.end_headers()
+                if not head_only:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        handler.wfile.write(chunk)
+        except BrokenPipeError:
+            pass
+        except Exception as e:
+            CONTROLLER.proxy_error = str(e)
+            print(f"[PROXY] Erro: {e}")
+            try:
+                handler.send_error(502, str(e))
+            except Exception:
+                pass
 
 CONTROLLER = None
 
@@ -264,9 +380,19 @@ class APIHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self._send_json(200, {"ok": True})
 
+    def do_HEAD(self):
+        if urlparse(self.path).path.startswith("/stream/"):
+            CONTROLLER.handle_stream_proxy(self, head_only=True)
+        else:
+            self.send_response(200)
+            self.end_headers()
+
     def do_GET(self):
         path = urlparse(self.path).path.rstrip("/")
         try:
+            if path.startswith("/stream/"):
+                CONTROLLER.handle_stream_proxy(self, head_only=False)
+                return
             if path in ("", "/"):
                 html = (ROOT_DIR / "index.html").read_bytes()
                 self.send_response(200)
@@ -279,10 +405,25 @@ class APIHandler(BaseHTTPRequestHandler):
                 self._send_json(200, CONTROLLER.get_status())
             elif path == "/api/discover":
                 self._send_json(200, CONTROLLER.discover(force=True))
+            elif path == "/api/history":
+                self._send_json(200, {"items": CONTROLLER.load_history()})
             elif path == "/api/files":
                 self._send_json(200, CONTROLLER.list_local_videos())
             elif path.startswith("/api/apps/"):
                 self._send_json(200, CONTROLLER.dial_app(path.split("/")[-1], "status"))
+            else:
+                self._send_json(404, {"error": "Rota nao encontrada"})
+        except Exception as e:
+            self._send_json(500, {"error": str(e)})
+
+    def do_DELETE(self):
+        path = urlparse(self.path).path.rstrip("/")
+        try:
+            if path == "/api/history":
+                self._send_json(200, {"items": CONTROLLER.clear_history()})
+            elif path.startswith("/api/history/"):
+                item_id = path.split("/")[-1]
+                self._send_json(200, {"items": CONTROLLER.delete_history_item(item_id)})
             else:
                 self._send_json(404, {"error": "Rota nao encontrada"})
         except Exception as e:
@@ -326,7 +467,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 res = CONTROLLER.cast(
                     file_path=body.get("file"),
                     media_url=body.get("url"),
-                    title=body.get("title", "AOC Cast"),
+                    title=body.get("title"),
                     wake_ui=bool(body.get("wake_ui", True)),
                     transcode=bool(body.get("transcode", False)),
                 )
@@ -354,6 +495,7 @@ def main():
         subprocess.run(["termux-wake-lock"], check=False)
 
     CONTROLLER = AOCTVController(media_dir=Path(args.media_dir).expanduser().resolve(), media_port=args.media_port)
+    CONTROLLER.api_port = args.port
     CONTROLLER.start_media_server()
 
     try:

@@ -102,6 +102,14 @@
     <div id="fileList"><span class="file-meta">Carregando vídeos...</span></div>
   </div>
 
+    <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <h2 style="margin:0;">Histórico</h2>
+      <button class="btn-sm danger" onclick="clearHistory()">Apagar histórico</button>
+    </div>
+    <div id="historyList"><span class="file-meta">Carregando histórico...</span></div>
+  </div>
+
   <div id="toast"></div>
 
 <script>
@@ -155,7 +163,7 @@ function castUrl() {
 
 function castFile(path) {
   toast('Preparando vídeo e acordando TV...');
-  api('/api/cast', { file: path, wake_ui: true });
+  api('/api/cast', { file: path, wake_ui: true }).then(loadHistory);
 }
 
 document.getElementById('seekBar').addEventListener('change', (e) => {
@@ -180,6 +188,8 @@ async function refreshStatus() {
       document.getElementById('volVal').textContent = d.volume;
     }
     isMuted = !!d.muted;
+    if (d.proxy_error && !window._lastProxyErr) { window._lastProxyErr = d.proxy_error; toast('Bloqueio na URL externa: ' + d.proxy_error); }
+    if (!d.proxy_error) window._lastProxyErr = null;
     document.getElementById('muteBtn').textContent = isMuted ? '🔇 Mudo' : '🔊 Som';
   } catch (_) {}
 }
@@ -225,6 +235,54 @@ async function loadFiles() {
   } catch (e) { document.getElementById('fileList').textContent = 'Erro ao listar arquivos'; }
 }
 
+function renderHistory(items) {
+  const box = document.getElementById('historyList');
+  if (!items || !items.length) {
+    box.innerHTML = '<span class="file-meta">Nenhum vídeo no histórico ainda.</span>';
+    return;
+  }
+  box.innerHTML = items.map(it => {
+    const safeSrc = it.source.replace(/'/g, "\\'");
+    const fn = it.is_url
+      ? `api('/api/cast', { url: '${safeSrc}', wake_ui: true }).then(loadHistory)`
+      : `api('/api/cast', { file: '${safeSrc}', wake_ui: true }).then(loadHistory)`;
+    return `
+      <div class="file-item">
+        <button class="btn-sm danger" style="padding:5px 9px;" title="Remover" onclick="delHistory('${it.id}')">x</button>
+        <div style="flex:1;min-width:0;">
+          <div class="file-name">${it.title}</div>
+          <div class="file-meta">⏱ ${it.duration || '--:--:--'} • 💾 ${it.size_mb || 0} MB</div>
+        </div>
+        <button class="primary btn-sm" onclick="${fn}">▶</button>
+      </div>
+    `;
+  }).join('');
+}
+
+async function loadHistory() {
+  try {
+    const r = await fetch(API + '/api/history');
+    const d = await r.json();
+    renderHistory(d.items || []);
+  } catch (_) {}
+}
+
+async function delHistory(id) {
+  const r = await fetch(API + '/api/history/' + id, { method: 'DELETE' });
+  const d = await r.json();
+  renderHistory(d.items || []);
+  toast('Item removido do histórico');
+}
+
+async function clearHistory() {
+  if (!confirm('Tem certeza que deseja apagar todo o histórico?')) return;
+  const r = await fetch(API + '/api/history', { method: 'DELETE' });
+  const d = await r.json();
+  renderHistory(d.items || []);
+  toast('Histórico apagado');
+}
+
+loadHistory();
 loadFiles();
 refreshStatus();
 setInterval(refreshStatus, 3000);

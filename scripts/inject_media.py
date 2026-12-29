@@ -58,6 +58,7 @@ def build_didl_lite(media_url: str, title: str = "AOC Cast") -> str:
     )
     return (
         didl
+        .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace('"', "&quot;")
@@ -128,7 +129,7 @@ def main() -> None:
     set_uri_body = (
         f'<u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
         f'  <InstanceID>0</InstanceID>'
-        f'  <CurrentURI>{media_url}</CurrentURI>'
+        f'  <CurrentURI>{media_url.replace("&", "&amp;")}</CurrentURI>'
         f'  <CurrentURIMetaData>{didl}</CurrentURIMetaData>'
         f'</u:SetAVTransportURI>'
     )
